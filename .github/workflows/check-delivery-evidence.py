@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Publish the delivery evidence commit status for GitHub Actions events."""
 
+from collections import Counter
 from datetime import datetime
 import json
 import os
@@ -17,6 +18,7 @@ TEST_STEP = "Test verified PR head"
 SHA = r"[0-9a-fA-F]{40}"
 WORKFLOW_DIR = ".github/workflows/"
 TRIGGER_FILE = "delivery-evidence-trigger.yml"
+UNVERIFIED_CI = "無法確認 CI 屬於本 PR（fork PR 不支援）"
 SESSION_SEGMENT = r"[A-Za-z0-9](?:[A-Za-z0-9._~:-]|%[0-9A-Fa-f]{2})*"
 PR_COMMENTS = """
 query PRComments($owner: String!, $repo: String!, $number: Int!, $after: String) {
@@ -36,30 +38,6 @@ query PRComments($owner: String!, $repo: String!, $number: Int!, $after: String)
   }
 }
 """
-PR_BASE_HISTORY = """
-query PRBaseHistory($owner: String!, $repo: String!, $number: Int!) {
-  repository(owner: $owner, name: $repo) {
-    pullRequest(number: $number) {
-      baseRefName
-      createdAt
-      timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) {
-        nodes {
-          ... on BaseRefChangedEvent { createdAt currentRefName }
-        }
-      }
-    }
-  }
-}
-"""
-
-
-def timestamp(value):
-    if not isinstance(value, str):
-        raise ValueError("GitHub did not return an evidence timestamp")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("GitHub evidence timestamp has no timezone")
-    return parsed
 
 
 class GitHub:
@@ -116,16 +94,6 @@ class GitHub:
                 raise ValueError("GitHub did not advance the PR comments cursor")
             cursor = next_cursor
 
-    def pr_base_since(self, pr):
-        details = self.pr_graphql(pr["number"], PR_BASE_HISTORY)
-        base = pr["base"]["ref"]
-        changes = details["timelineItems"]["nodes"]
-        if not isinstance(changes, list):
-            raise ValueError(f"GitHub did not return base history for PR #{pr['number']}")
-        if details["baseRefName"] != base or (changes and changes[0]["currentRefName"] != base):
-            raise ValueError(f"Base history does not match current target for PR #{pr['number']}")
-        return timestamp(changes[0]["createdAt"] if changes else details["createdAt"])
-
     def post_status(self, sha, state, reason, run_url):
         if not re.fullmatch(SHA, sha):
             raise ValueError("GitHub returned an invalid PR head SHA")
@@ -176,7 +144,7 @@ def required_ci_config(source, publisher_file):
 
 def review_failure(comments, head, author, session_prefix):
     def review_order(comment):
-        created = timestamp(comment["createdAt"])
+        created = datetime.fromisoformat(comment["createdAt"].replace("Z", "+00:00"))
         return created, int(comment["fullDatabaseId"])
 
     def by_reviewer(comment):
@@ -220,21 +188,21 @@ def review_failure(comments, head, author, session_prefix):
     return None
 
 
+def run_matches_head(run, head):
+    return (
+        run["event"] == "pull_request"
+        and run["head_sha"] == head["sha"]
+        and run["head_branch"] == head["ref"]
+        and (run.get("head_repository") or {}).get("id") == head["repo"]["id"]
+    )
+
+
 def run_matches_pr(run, pr):
-    head = pr["head"]
-    if not head.get("repo") or (
-        run["event"] != "pull_request"
-        or run["head_sha"] != head["sha"]
-        or run["head_branch"] != head["ref"]
-        or (run.get("head_repository") or {}).get("id") != head["repo"]["id"]
-    ):
-        return False
-    associated = run["pull_requests"]
-    return not associated or any(
+    return any(
         ref["number"] == pr["number"]
         and ref["base"]["repo"]["id"] == pr["base"]["repo"]["id"]
         and ref["base"]["ref"] == pr["base"]["ref"]
-        for ref in associated
+        for ref in (run.get("pull_requests") or [])
     )
 
 
@@ -251,20 +219,6 @@ class DeliveryCheck:
         self.required_ci = required_ci
         self.run_url = run_url
 
-    def candidate_heads(self, event_name, event, open_prs):
-        if event_name == "issue_comment":
-            pr = self.api.get(f"/pulls/{event['issue']['number']}")
-            return {pr["head"]["sha"]} if pr["state"] == "open" else set()
-        if event_name == "workflow_run":
-            run = event["workflow_run"]
-            if run.get("path") == WORKFLOW_DIR + TRIGGER_FILE and run["event"] == "pull_request":
-                # The initiating PR can be closed or have a different base from the eligible PR.
-                return {pr["head"]["sha"] for pr in open_prs if pr["head"]["sha"] == run["head_sha"]}
-            if run.get("path") not in {WORKFLOW_DIR + file for file in self.required_ci}:
-                return set()
-            return {pr["head"]["sha"] for pr in open_prs if run_matches_pr(run, pr)}
-        return set()
-
     def workflow_blob(self, path, ref):
         try:
             result = self.api.get(f"/contents/{path}", ref=ref)
@@ -276,7 +230,6 @@ class DeliveryCheck:
 
     def ci_failure(self, pr):
         head = pr["head"]["sha"]
-        base_since = None
         for file, required_jobs in self.required_ci.items():
             path = WORKFLOW_DIR + file
             base_blob = self.workflow_blob(path, self.default_branch)
@@ -289,19 +242,15 @@ class DeliveryCheck:
                 event="pull_request",
                 head_sha=head,
             )
-            candidates = []
-            for run in runs:
-                if not run_matches_pr(run, pr):
-                    continue
-                if not run["pull_requests"]:
-                    if base_since is None:
-                        base_since = self.api.pr_base_since(pr)
-                    # Equal timestamps cannot establish ordering at GitHub's one-second resolution.
-                    if not run.get("created_at") or timestamp(run["created_at"]) <= base_since:
-                        continue
-                candidates.append(run)
-            latest = max(candidates, key=lambda run: run["run_number"], default=None)
+            matching_head = [run for run in runs if run_matches_head(run, pr["head"])]
+            latest = max(
+                (run for run in matching_head if run_matches_pr(run, pr)),
+                key=lambda run: run["run_number"],
+                default=None,
+            )
             if latest is None:
+                if any(not run.get("pull_requests") for run in matching_head):
+                    return UNVERIFIED_CI
                 return f"{file} 缺少當前提交的 CI 執行"
             if not completed_success(latest):
                 result = latest["conclusion"] or latest["status"]
@@ -327,6 +276,8 @@ class DeliveryCheck:
     def evaluate(self, pr, shared):
         if shared:
             return "failure", "同一提交有多張開啟中的 PR"
+        if (pr["head"].get("repo") or {}).get("id") != pr["base"]["repo"]["id"]:
+            return "failure", UNVERIFIED_CI
         comments = self.api.pr_comments(pr["number"])
         reason = review_failure(comments, pr["head"]["sha"], self.author, self.session_prefix)
         if not reason:
@@ -334,21 +285,18 @@ class DeliveryCheck:
         return ("failure", reason) if reason else ("success", "當前提交的審查與必要 CI 均通過")
 
     def publish(self, event_name, event):
-        if event_name == "issue_comment" and (
-            not event["issue"].get("pull_request")
-            or (event["comment"].get("user") or {}).get("login", "").casefold() != self.author.casefold()
-        ):
+        if event_name == "issue_comment" and not event["issue"].get("pull_request"):
             return
 
         open_prs = list(self.api.pages("/pulls", state="open"))
-        heads = self.candidate_heads(event_name, event, open_prs)
-        for sha in sorted(heads):
-            sharing = [pr for pr in open_prs if pr["head"]["sha"] == sha]
-            eligible = [pr for pr in sharing if pr["base"]["ref"] == self.default_branch]
-            if not eligible:
+        head_counts = Counter(pr["head"]["sha"] for pr in open_prs)
+        published = set()
+        for open_pr in open_prs:
+            sha = open_pr["head"]["sha"]
+            if open_pr["base"]["ref"] != self.default_branch or sha in published:
                 continue
 
-            pr_path = f"/pulls/{eligible[0]['number']}"
+            pr_path = f"/pulls/{open_pr['number']}"
             pr = self.api.get(pr_path)
             if (
                 pr["state"] != "open"
@@ -357,7 +305,7 @@ class DeliveryCheck:
             ):
                 continue
             try:
-                state, reason = self.evaluate(pr, shared=len(sharing) > 1)
+                state, reason = self.evaluate(pr, shared=head_counts[sha] > 1)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 print(f"Could not read evidence for PR #{pr['number']}: {error}", file=sys.stderr)
                 state, reason = "error", "讀取交付證據失敗，請查看 Actions 紀錄"
@@ -371,6 +319,7 @@ class DeliveryCheck:
                 print(f"PR #{pr['number']} changed while checking {sha}; no status published.")
                 continue
             self.api.post_status(sha, state, reason, self.run_url)
+            published.add(sha)
             print(f"PR #{pr['number']} {sha}: {state} — {reason}")
 
 
