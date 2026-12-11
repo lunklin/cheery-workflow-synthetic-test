@@ -4,16 +4,15 @@ name: CHEERY Delivery Evidence
 env:
   REVIEW_COMMENT_AUTHOR: lunklin
   REVIEW_SESSION_PREFIX: https://app.t3.codes/threads/
+  # Required CI should listen to opened, synchronize and reopened. The trigger handles edited.
   REQUIRED_CI_JSON: '{"synthetic-ci.yml":["Synthetic smoke"]}'
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, edited, closed]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:
-    # Use the workflow display names corresponding to REQUIRED_CI_JSON.
-    workflows: [Synthetic CI]
+    # Keep the trigger and add the display names corresponding to REQUIRED_CI_JSON.
+    workflows: [CHEERY Delivery Evidence Trigger, Synthetic CI]
     types: [requested, in_progress, completed]
 
 permissions: {}

@@ -1,0 +1,15 @@
+name: CHEERY Delivery Evidence Trigger
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, closed]
+
+permissions: {}
+
+jobs:
+  signal:
+    name: Signal pull request change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: ':'
