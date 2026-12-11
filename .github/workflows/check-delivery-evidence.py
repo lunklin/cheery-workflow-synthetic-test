@@ -16,6 +16,7 @@ CONTEXT = "cheery/delivery-evidence"
 TEST_STEP = "Test verified PR head"
 SHA = r"[0-9a-fA-F]{40}"
 WORKFLOW_DIR = ".github/workflows/"
+TRIGGER_FILE = "delivery-evidence-trigger.yml"
 SESSION_SEGMENT = r"[A-Za-z0-9](?:[A-Za-z0-9._~:-]|%[0-9A-Fa-f]{2})*"
 PR_COMMENTS = """
 query PRComments($owner: String!, $repo: String!, $number: Int!, $after: String) {
@@ -35,6 +36,30 @@ query PRComments($owner: String!, $repo: String!, $number: Int!, $after: String)
   }
 }
 """
+PR_BASE_HISTORY = """
+query PRBaseHistory($owner: String!, $repo: String!, $number: Int!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      baseRefName
+      createdAt
+      timelineItems(itemTypes: [BASE_REF_CHANGED_EVENT], last: 1) {
+        nodes {
+          ... on BaseRefChangedEvent { createdAt currentRefName }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError("GitHub did not return an evidence timestamp")
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("GitHub evidence timestamp has no timezone")
+    return parsed
 
 
 class GitHub:
@@ -69,18 +94,19 @@ class GitHub:
                 break
             page += 1
 
+    def pr_graphql(self, number, query, **variables):
+        payload, _ = self.request(self.graphql_url, data={
+            "query": query,
+            "variables": {"owner": self.owner, "repo": self.name, "number": number, **variables},
+        })
+        if payload.get("errors"):
+            raise ValueError(f"GraphQL could not read evidence for PR #{number}")
+        return payload["data"]["repository"]["pullRequest"]
+
     def pr_comments(self, number):
         cursor = None
         while True:
-            payload, _ = self.request(self.graphql_url, data={
-                "query": PR_COMMENTS,
-                "variables": {
-                    "owner": self.owner, "repo": self.name, "number": number, "after": cursor,
-                },
-            })
-            if payload.get("errors"):
-                raise ValueError("GraphQL could not read all PR comments")
-            comments = payload["data"]["repository"]["pullRequest"]["comments"]
+            comments = self.pr_graphql(number, PR_COMMENTS, after=cursor)["comments"]
             yield from comments["nodes"]
             page = comments["pageInfo"]
             if not page["hasNextPage"]:
@@ -89,6 +115,16 @@ class GitHub:
             if not next_cursor or next_cursor == cursor:
                 raise ValueError("GitHub did not advance the PR comments cursor")
             cursor = next_cursor
+
+    def pr_base_since(self, pr):
+        details = self.pr_graphql(pr["number"], PR_BASE_HISTORY)
+        base = pr["base"]["ref"]
+        changes = details["timelineItems"]["nodes"]
+        if not isinstance(changes, list):
+            raise ValueError(f"GitHub did not return base history for PR #{pr['number']}")
+        if details["baseRefName"] != base or (changes and changes[0]["currentRefName"] != base):
+            raise ValueError(f"Base history does not match current target for PR #{pr['number']}")
+        return timestamp(changes[0]["createdAt"] if changes else details["createdAt"])
 
     def post_status(self, sha, state, reason, run_url):
         if not re.fullmatch(SHA, sha):
@@ -125,9 +161,9 @@ def required_ci_config(source, publisher_file):
     for file, jobs in workflows.items():
         if (
             not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", file)
-            or file.casefold() == publisher_file.casefold()
+            or file.casefold() in {publisher_file.casefold(), TRIGGER_FILE}
         ):
-            raise ValueError(f"Invalid required workflow or dependency on the publisher: {file}")
+            raise ValueError(f"Invalid required workflow or delivery evidence workflow: {file}")
         if (
             not isinstance(jobs, list)
             or not jobs
@@ -140,7 +176,7 @@ def required_ci_config(source, publisher_file):
 
 def review_failure(comments, head, author, session_prefix):
     def review_order(comment):
-        created = datetime.fromisoformat(comment["createdAt"].replace("Z", "+00:00"))
+        created = timestamp(comment["createdAt"])
         return created, int(comment["fullDatabaseId"])
 
     def by_reviewer(comment):
@@ -221,6 +257,9 @@ class DeliveryCheck:
             return {pr["head"]["sha"]} if pr["state"] == "open" else set()
         if event_name == "workflow_run":
             run = event["workflow_run"]
+            if run.get("path") == WORKFLOW_DIR + TRIGGER_FILE and run["event"] == "pull_request":
+                # The initiating PR can be closed or have a different base from the eligible PR.
+                return {pr["head"]["sha"] for pr in open_prs if pr["head"]["sha"] == run["head_sha"]}
             if run.get("path") not in {WORKFLOW_DIR + file for file in self.required_ci}:
                 return set()
             return {pr["head"]["sha"] for pr in open_prs if run_matches_pr(run, pr)}
@@ -237,6 +276,7 @@ class DeliveryCheck:
 
     def ci_failure(self, pr):
         head = pr["head"]["sha"]
+        base_since = None
         for file, required_jobs in self.required_ci.items():
             path = WORKFLOW_DIR + file
             base_blob = self.workflow_blob(path, self.default_branch)
@@ -249,11 +289,18 @@ class DeliveryCheck:
                 event="pull_request",
                 head_sha=head,
             )
-            latest = max(
-                (run for run in runs if run_matches_pr(run, pr)),
-                key=lambda run: run["run_number"],
-                default=None,
-            )
+            candidates = []
+            for run in runs:
+                if not run_matches_pr(run, pr):
+                    continue
+                if not run["pull_requests"]:
+                    if base_since is None:
+                        base_since = self.api.pr_base_since(pr)
+                    # Equal timestamps cannot establish ordering at GitHub's one-second resolution.
+                    if not run.get("created_at") or timestamp(run["created_at"]) <= base_since:
+                        continue
+                candidates.append(run)
+            latest = max(candidates, key=lambda run: run["run_number"], default=None)
             if latest is None:
                 return f"{file} 缺少當前提交的 CI 執行"
             if not completed_success(latest):
