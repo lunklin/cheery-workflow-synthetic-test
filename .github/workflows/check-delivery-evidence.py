@@ -91,19 +91,16 @@ class GitHub:
                 raise ValueError("GitHub did not advance the PR comments cursor")
             cursor = next_cursor
 
+    def latest_status(self, sha):
+        statuses = self.pages(f"/commits/{sha}/status", key="statuses")
+        return next((status for status in statuses if status["context"].casefold() == CONTEXT), None)
+
     def post_status(self, sha, state, reason, run_url):
         if not re.fullmatch(SHA, sha):
             raise ValueError("GitHub returned an invalid PR head SHA")
-        reason = reason[:140]
-        if state != "error":
-            statuses = self.pages(f"/commits/{sha}/status", key="statuses")
-            latest = next((status for status in statuses if status["context"].casefold() == CONTEXT), None)
-            if latest and (latest["state"], latest["description"]) == (state, reason):
-                return False
         self.request(f"{self.repository}/statuses/{sha}", data={
-            "context": CONTEXT, "state": state, "description": reason, "target_url": run_url,
+            "context": CONTEXT, "state": state, "description": reason[:140], "target_url": run_url,
         })
-        return True
 
 
 def valid_session_prefix(prefix):
@@ -206,6 +203,10 @@ def completed_success(item):
     return item["status"] == "completed" and item["conclusion"] == "success"
 
 
+def run_signature(run):
+    return run["id"], run["run_attempt"], run["status"], run["conclusion"]
+
+
 class DeliveryCheck:
     def __init__(self, api, default_branch, author, session_prefix, required_ci, run_url):
         self.api = api
@@ -224,7 +225,11 @@ class DeliveryCheck:
             raise
         return result["sha"] if isinstance(result, dict) and result["type"] == "file" else None
 
-    def ci_failure(self, pr):
+    def ci_runs(self, file, head):
+        return self.api.pages(f"/actions/workflows/{quote(file, safe='')}/runs",
+                              key="workflow_runs", head_sha=head)
+
+    def ci_failure(self, pr, verified):
         head = pr["head"]["sha"]
         for file, required_jobs in self.required_ci.items():
             path = WORKFLOW_DIR + file
@@ -232,11 +237,7 @@ class DeliveryCheck:
             if not base_blob or self.workflow_blob(path, head) != base_blob:
                 return f"{file} 與預設分支版本不同或缺檔，請 Lead 核對"
 
-            runs = list(self.api.pages(
-                f"/actions/workflows/{quote(file, safe='')}/runs",
-                key="workflow_runs",
-                head_sha=head,
-            ))
+            runs = list(self.ci_runs(file, head))
             if not runs:
                 return f"{file} 缺少當前提交的 CI 執行"
             if len(runs) != 1:
@@ -263,9 +264,10 @@ class DeliveryCheck:
                 steps = [step for step in job["steps"] if step["name"] == TEST_STEP]
                 if len(steps) != 1 or not completed_success(steps[0]):
                     return f"{file} 的 {name} 未通過 {TEST_STEP}"
+            verified[file] = run_signature(run)
         return None
 
-    def evaluate(self, pr, shared):
+    def evaluate(self, pr, shared, verified):
         if shared:
             return "failure", "同一提交有多張開啟中的 PR"
         if (pr["head"].get("repo") or {}).get("id") != pr["base"]["repo"]["id"]:
@@ -273,18 +275,26 @@ class DeliveryCheck:
         comments = self.api.pr_comments(pr["number"])
         reason = review_failure(comments, pr["head"]["sha"], self.author, self.session_prefix)
         if not reason:
-            reason = self.ci_failure(pr)
+            reason = self.ci_failure(pr, verified)
         return ("failure", reason) if reason else ("success", "當前提交的審查與必要 CI 均通過")
 
-    def publish_current(self, number, sha, state, reason):
+    def publish_current(self, number, sha, state, reason, verified=None):
         current = self.api.get(f"/pulls/{number}")
         if (current["state"], current["head"]["sha"], current["base"]["ref"]) != (
             "open", sha, self.default_branch,
         ):
             print(f"PR #{number} changed while checking {sha}; no status published.")
             return False
-        changed = self.api.post_status(sha, state, reason, self.run_url)
-        action = "Published" if changed else "Unchanged"
+        latest = self.api.latest_status(sha) if state != "error" else None
+        if state == "success" and any(
+            [run_signature(run) for run in self.ci_runs(file, sha)] != [signature]
+            for file, signature in verified.items()
+        ):
+            state, reason = "failure", "CI 執行已變更，等待下次判定"
+        action = "Unchanged"
+        if not latest or (latest["state"], latest["description"]) != (state, reason[:140]):
+            self.api.post_status(sha, state, reason, self.run_url)
+            action = "Published"
         print(f"{action} PR #{number} {sha}: {state} — {reason}")
         return True
 
@@ -301,8 +311,9 @@ class DeliveryCheck:
             if pr["base"]["ref"] != self.default_branch or sha in published:
                 continue
             try:
-                state, reason = self.evaluate(pr, shared=head_counts[sha] > 1)
-                current = self.publish_current(number, sha, state, reason)
+                verified = {}
+                state, reason = self.evaluate(pr, head_counts[sha] > 1, verified)
+                current = self.publish_current(number, sha, state, reason, verified)
             except Exception as error:
                 failed = True
                 print(f"PR #{number} {sha}: {type(error).__name__}: {error}", file=sys.stderr)
