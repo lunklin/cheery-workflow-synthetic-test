@@ -72,19 +72,16 @@ class GitHub:
                 break
             page += 1
 
-    def pr_graphql(self, number, query, **variables):
-        payload, _ = self.request(self.graphql_url, data={
-            "query": query,
-            "variables": {"owner": self.owner, "repo": self.name, "number": number, **variables},
-        })
-        if payload.get("errors"):
-            raise ValueError(f"GraphQL could not read evidence for PR #{number}")
-        return payload["data"]["repository"]["pullRequest"]
-
     def pr_comments(self, number):
         cursor = None
         while True:
-            comments = self.pr_graphql(number, PR_COMMENTS, after=cursor)["comments"]
+            payload, _ = self.request(self.graphql_url, data={
+                "query": PR_COMMENTS,
+                "variables": {"owner": self.owner, "repo": self.name, "number": number, "after": cursor},
+            })
+            if payload.get("errors"):
+                raise ValueError(f"GraphQL could not read evidence for PR #{number}")
+            comments = payload["data"]["repository"]["pullRequest"]["comments"]
             yield from comments["nodes"]
             page = comments["pageInfo"]
             if not page["hasNextPage"]:
@@ -97,15 +94,18 @@ class GitHub:
     def post_status(self, sha, state, reason, run_url):
         if not re.fullmatch(SHA, sha):
             raise ValueError("GitHub returned an invalid PR head SHA")
-        self.request(
-            f"{self.repository}/statuses/{sha}",
-            data={
-                "context": CONTEXT,
-                "state": state,
-                "description": reason[:140],
-                "target_url": run_url,
-            },
+        reason = reason[:140]
+        latest = next(
+            (status for status in self.pages(f"/commits/{sha}/status", key="statuses")
+             if status["context"].casefold() == CONTEXT),
+            None,
         )
+        if latest and (latest["state"], latest["description"]) == (state, reason):
+            return False
+        self.request(f"{self.repository}/statuses/{sha}", data={
+            "context": CONTEXT, "state": state, "description": reason, "target_url": run_url,
+        })
+        return True
 
 
 def valid_session_prefix(prefix):
@@ -242,16 +242,15 @@ class DeliveryCheck:
                 event="pull_request",
                 head_sha=head,
             )
-            matching_head = [run for run in runs if run_matches_head(run, pr["head"])]
             latest = max(
-                (run for run in matching_head if run_matches_pr(run, pr)),
+                (run for run in runs if run_matches_head(run, pr["head"])),
                 key=lambda run: run["run_number"],
                 default=None,
             )
             if latest is None:
-                if any(not run.get("pull_requests") for run in matching_head):
-                    return UNVERIFIED_CI
                 return f"{file} 缺少當前提交的 CI 執行"
+            if not run_matches_pr(latest, pr):
+                return UNVERIFIED_CI
             if not completed_success(latest):
                 result = latest["conclusion"] or latest["status"]
                 return f"{file} CI 未成功（{result}）"
@@ -284,43 +283,44 @@ class DeliveryCheck:
             reason = self.ci_failure(pr)
         return ("failure", reason) if reason else ("success", "當前提交的審查與必要 CI 均通過")
 
+    def publish_current(self, number, sha, state, reason):
+        current = self.api.get(f"/pulls/{number}")
+        if (current["state"], current["head"]["sha"], current["base"]["ref"]) != (
+            "open", sha, self.default_branch,
+        ):
+            print(f"PR #{number} changed while checking {sha}; no status published.")
+            return False
+        changed = self.api.post_status(sha, state, reason, self.run_url)
+        action = "Published" if changed else "Unchanged"
+        print(f"{action} PR #{number} {sha}: {state} — {reason}")
+        return True
+
     def publish(self, event_name, event):
         if event_name == "issue_comment" and not event["issue"].get("pull_request"):
-            return
+            return 0
 
         open_prs = list(self.api.pages("/pulls", state="open"))
         head_counts = Counter(pr["head"]["sha"] for pr in open_prs)
         published = set()
-        for open_pr in open_prs:
-            sha = open_pr["head"]["sha"]
-            if open_pr["base"]["ref"] != self.default_branch or sha in published:
-                continue
-
-            pr_path = f"/pulls/{open_pr['number']}"
-            pr = self.api.get(pr_path)
-            if (
-                pr["state"] != "open"
-                or pr["head"]["sha"] != sha
-                or pr["base"]["ref"] != self.default_branch
-            ):
+        failed = False
+        for pr in open_prs:
+            sha, number = pr["head"]["sha"], pr["number"]
+            if pr["base"]["ref"] != self.default_branch or sha in published:
                 continue
             try:
                 state, reason = self.evaluate(pr, shared=head_counts[sha] > 1)
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                print(f"Could not read evidence for PR #{pr['number']}: {error}", file=sys.stderr)
-                state, reason = "error", "讀取交付證據失敗，請查看 Actions 紀錄"
-
-            current = self.api.get(pr_path)
-            if (
-                current["state"] != "open"
-                or current["head"]["sha"] != sha
-                or current["base"]["ref"] != self.default_branch
-            ):
-                print(f"PR #{pr['number']} changed while checking {sha}; no status published.")
-                continue
-            self.api.post_status(sha, state, reason, self.run_url)
-            published.add(sha)
-            print(f"PR #{pr['number']} {sha}: {state} — {reason}")
+                current = self.publish_current(number, sha, state, reason)
+            except Exception as error:
+                failed = True
+                print(f"PR #{number} {sha}: {type(error).__name__}: {error}", file=sys.stderr)
+                try:
+                    current = self.publish_current(number, sha, "error", "交付證據處理失敗，請查看 Actions 紀錄")
+                except Exception as publish_error:
+                    print(f"PR #{number} {sha}: could not publish error status: {publish_error}", file=sys.stderr)
+                    continue
+            if current:
+                published.add(sha)
+        return int(failed)
 
 
 def main():
@@ -335,10 +335,10 @@ def main():
         raise ValueError("Set REVIEW_COMMENT_AUTHOR and a valid HTTPS REVIEW_SESSION_PREFIX")
     run_url = f"{env['GITHUB_SERVER_URL']}/{repository}/actions/runs/{env['GITHUB_RUN_ID']}"
     event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
-    DeliveryCheck(
+    return DeliveryCheck(
         api, event["repository"]["default_branch"], author, prefix, required_ci, run_url
     ).publish(env["GITHUB_EVENT_NAME"], event)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
