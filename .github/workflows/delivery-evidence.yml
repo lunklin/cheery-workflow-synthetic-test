@@ -8,7 +8,7 @@ env:
 
 on:
   pull_request_target:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened, edited, closed]
   issue_comment:
     types: [created, edited, deleted]
   workflow_run:

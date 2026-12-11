@@ -16,20 +16,39 @@ CONTEXT = "cheery/delivery-evidence"
 TEST_STEP = "Test verified PR head"
 SHA = r"[0-9a-fA-F]{40}"
 WORKFLOW_DIR = ".github/workflows/"
+SESSION_SEGMENT = r"[A-Za-z0-9](?:[A-Za-z0-9._~:-]|%[0-9A-Fa-f]{2})*"
+PR_COMMENTS = """
+query PRComments($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $after) {
+        nodes {
+          author { login }
+          body
+          createdAt
+          fullDatabaseId
+          lastEditedAt
+        }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
 
 
 class GitHub:
-    def __init__(self, server, repository, token):
-        self.server = server
-        self.repository = f"/repos/{repository}"
+    def __init__(self, server, graphql_url, repository, token):
+        self.repository = f"{server}/repos/{repository}"
+        self.graphql_url = graphql_url
+        self.owner, self.name = repository.split("/")
         self.headers = {
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
             "Content-Type": "application/json",
         }
 
-    def request(self, path, *, query=None, data=None):
-        url = self.server + path
+    def request(self, url, *, query=None, data=None):
         if query:
             url += "?" + urlencode(query)
         body = None if data is None else json.dumps(data).encode("utf-8")
@@ -49,6 +68,27 @@ class GitHub:
             if 'rel="next"' not in links:
                 break
             page += 1
+
+    def pr_comments(self, number):
+        cursor = None
+        while True:
+            payload, _ = self.request(self.graphql_url, data={
+                "query": PR_COMMENTS,
+                "variables": {
+                    "owner": self.owner, "repo": self.name, "number": number, "after": cursor,
+                },
+            })
+            if payload.get("errors"):
+                raise ValueError("GraphQL could not read all PR comments")
+            comments = payload["data"]["repository"]["pullRequest"]["comments"]
+            yield from comments["nodes"]
+            page = comments["pageInfo"]
+            if not page["hasNextPage"]:
+                break
+            next_cursor = page["endCursor"]
+            if not next_cursor or next_cursor == cursor:
+                raise ValueError("GitHub did not advance the PR comments cursor")
+            cursor = next_cursor
 
     def post_status(self, sha, state, reason, run_url):
         if not re.fullmatch(SHA, sha):
@@ -99,34 +139,32 @@ def required_ci_config(source, publisher_file):
 
 
 def review_failure(comments, head, author, session_prefix):
-    def review_lines(comment):
-        return (comment.get("body") or "").splitlines()
+    def review_order(comment):
+        created = datetime.fromisoformat(comment["createdAt"].replace("Z", "+00:00"))
+        return created, int(comment["fullDatabaseId"])
 
-    def timestamp(comment, field):
-        return datetime.fromisoformat(comment[field].replace("Z", "+00:00"))
-
-    candidates = []
-    for comment in comments:
-        lines = review_lines(comment)
-        if (
-            (comment.get("user") or {}).get("login", "").casefold() == author.casefold()
-            and lines
-            and lines[0].startswith("Review:")
-        ):
-            candidates.append(comment)
-    if not candidates:
+    # The edit marker remains even if editing removed the Review: prefix.
+    latest = max(
+        (
+            comment
+            for comment in comments
+            if (comment["author"] or {}).get("login", "").casefold() == author.casefold()
+            and (comment["lastEditedAt"] is not None or comment["body"].startswith("Review:"))
+        ),
+        key=review_order,
+        default=None,
+    )
+    if latest is None:
         return "找不到審查結論留言"
-
-    latest = max(candidates, key=lambda comment: (timestamp(comment, "created_at"), comment["id"]))
-    if timestamp(latest, "updated_at") > timestamp(latest, "created_at"):
+    if latest["lastEditedAt"] is not None:
         return "結論留言被編輯，請另貼新留言"
 
-    lines = review_lines(latest)
+    lines = latest["body"].splitlines()
     verdict = re.fullmatch(rf"Review: (PASS|FAIL) ({SHA})", lines[0])
     if not verdict:
         return "最新審查結論格式錯誤"
     if len(lines) < 2 or not re.fullmatch(
-        rf"Review-Session: {re.escape(session_prefix)}[A-Za-z0-9][A-Za-z0-9._~%:-]*",
+        rf"Review-Session: {re.escape(session_prefix)}{SESSION_SEGMENT}(?:/{SESSION_SEGMENT})*",
         lines[1],
     ):
         return "最新審查結論缺少有效會話連結"
@@ -148,7 +186,9 @@ def run_matches_pr(run, pr):
         return False
     associated = run["pull_requests"]
     return not associated or any(
-        ref["number"] == pr["number"] and ref["base"]["repo"]["id"] == pr["base"]["repo"]["id"]
+        ref["number"] == pr["number"]
+        and ref["base"]["repo"]["id"] == pr["base"]["repo"]["id"]
+        and ref["base"]["ref"] == pr["base"]["ref"]
         for ref in associated
     )
 
@@ -235,7 +275,7 @@ class DeliveryCheck:
     def evaluate(self, pr, shared):
         if shared:
             return "failure", "同一提交有多張開啟中的 PR"
-        comments = self.api.pages(f"/issues/{pr['number']}/comments")
+        comments = self.api.pr_comments(pr["number"])
         reason = review_failure(comments, pr["head"]["sha"], self.author, self.session_prefix)
         if not reason:
             reason = self.ci_failure(pr)
@@ -285,7 +325,7 @@ class DeliveryCheck:
 def main():
     env = os.environ
     repository = env["GITHUB_REPOSITORY"]
-    api = GitHub(env["GITHUB_API_URL"], repository, env["GITHUB_TOKEN"])
+    api = GitHub(env["GITHUB_API_URL"], env["GITHUB_GRAPHQL_URL"], repository, env["GITHUB_TOKEN"])
     publisher_file = env["GITHUB_WORKFLOW_REF"].split("@", 1)[0].rsplit("/", 1)[-1]
     required_ci = required_ci_config(env["REQUIRED_CI_JSON"], publisher_file)
     prefix = env["REVIEW_SESSION_PREFIX"]
