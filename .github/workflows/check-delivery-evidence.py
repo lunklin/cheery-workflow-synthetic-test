@@ -95,13 +95,11 @@ class GitHub:
         if not re.fullmatch(SHA, sha):
             raise ValueError("GitHub returned an invalid PR head SHA")
         reason = reason[:140]
-        latest = next(
-            (status for status in self.pages(f"/commits/{sha}/status", key="statuses")
-             if status["context"].casefold() == CONTEXT),
-            None,
-        )
-        if latest and (latest["state"], latest["description"]) == (state, reason):
-            return False
+        if state != "error":
+            statuses = self.pages(f"/commits/{sha}/status", key="statuses")
+            latest = next((status for status in statuses if status["context"].casefold() == CONTEXT), None)
+            if latest and (latest["state"], latest["description"]) == (state, reason):
+                return False
         self.request(f"{self.repository}/statuses/{sha}", data={
             "context": CONTEXT, "state": state, "description": reason, "target_url": run_url,
         })
@@ -188,21 +186,19 @@ def review_failure(comments, head, author, session_prefix):
     return None
 
 
-def run_matches_head(run, head):
+def run_matches_pr(run, pr):
+    head, base = pr["head"], pr["base"]
     return (
         run["event"] == "pull_request"
         and run["head_sha"] == head["sha"]
         and run["head_branch"] == head["ref"]
-        and (run.get("head_repository") or {}).get("id") == head["repo"]["id"]
-    )
-
-
-def run_matches_pr(run, pr):
-    return any(
-        ref["number"] == pr["number"]
-        and ref["base"]["repo"]["id"] == pr["base"]["repo"]["id"]
-        and ref["base"]["ref"] == pr["base"]["ref"]
-        for ref in (run.get("pull_requests") or [])
+        and (run.get("head_repository") or {}).get("id") == base["repo"]["id"]
+        and any(
+            ref["number"] == pr["number"]
+            and ref["base"]["repo"]["id"] == base["repo"]["id"]
+            and ref["base"]["ref"] == base["ref"]
+            for ref in (run.get("pull_requests") or [])
+        )
     )
 
 
@@ -236,27 +232,24 @@ class DeliveryCheck:
             if not base_blob or self.workflow_blob(path, head) != base_blob:
                 return f"{file} 與預設分支版本不同或缺檔，請 Lead 核對"
 
-            runs = self.api.pages(
+            runs = list(self.api.pages(
                 f"/actions/workflows/{quote(file, safe='')}/runs",
                 key="workflow_runs",
-                event="pull_request",
                 head_sha=head,
-            )
-            latest = max(
-                (run for run in runs if run_matches_head(run, pr["head"])),
-                key=lambda run: run["run_number"],
-                default=None,
-            )
-            if latest is None:
+            ))
+            if not runs:
                 return f"{file} 缺少當前提交的 CI 執行"
-            if not run_matches_pr(latest, pr):
+            if len(runs) != 1:
+                return "同一提交有多次必要 CI 執行，首版不支援，請推一個新提交"
+            run, = runs
+            if not run_matches_pr(run, pr):
                 return UNVERIFIED_CI
-            if not completed_success(latest):
-                result = latest["conclusion"] or latest["status"]
+            if not completed_success(run):
+                result = run["conclusion"] or run["status"]
                 return f"{file} CI 未成功（{result}）"
 
             jobs = list(self.api.pages(
-                f"/actions/runs/{latest['id']}/attempts/{latest['run_attempt']}/jobs",
+                f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs",
                 key="jobs",
             ))
             for name in required_jobs:
