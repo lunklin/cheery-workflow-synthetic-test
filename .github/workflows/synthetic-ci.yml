@@ -1,0 +1,47 @@
+name: Synthetic CI
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: Synthetic smoke
+    if: github.head_ref != 'gate-test/skipped'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.head_ref == 'gate-test/old-checkout' && github.event.pull_request.base.sha || github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Wait for manual cancellation
+        if: github.head_ref == 'gate-test/cancelled'
+        run: sleep 240
+      - name: Allow a review before CI completes
+        if: github.head_ref == 'gate-test/late-ci'
+        run: sleep 120
+      - name: Test verified PR head
+        if: github.head_ref != 'gate-test/old-checkout'
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          test -s README.md
+          echo "Tested PR head $PR_HEAD"
+      - name: Test old base for the synthetic case
+        if: github.head_ref == 'gate-test/old-checkout'
+        shell: bash
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PR_BASE"
+          test "$PR_HEAD" != "$PR_BASE"
+          test -s README.md
+          echo "Tested old base $PR_BASE"
