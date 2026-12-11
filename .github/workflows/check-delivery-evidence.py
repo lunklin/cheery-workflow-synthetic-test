@@ -143,12 +143,21 @@ def review_failure(comments, head, author, session_prefix):
         created = datetime.fromisoformat(comment["createdAt"].replace("Z", "+00:00"))
         return created, int(comment["fullDatabaseId"])
 
+    def by_reviewer(comment):
+        account = comment["author"]
+        if account is None:
+            return False
+        login = account.get("login")
+        if not isinstance(login, str) or not login:
+            raise ValueError(f"Comment #{comment['fullDatabaseId']} has an author without a login")
+        return login.casefold() == author.casefold()
+
     # The edit marker remains even if editing removed the Review: prefix.
     latest = max(
         (
             comment
             for comment in comments
-            if (comment["author"] or {}).get("login", "").casefold() == author.casefold()
+            if by_reviewer(comment)
             and (comment["lastEditedAt"] is not None or comment["body"].startswith("Review:"))
         ),
         key=review_order,
@@ -157,7 +166,7 @@ def review_failure(comments, head, author, session_prefix):
     if latest is None:
         return "找不到審查結論留言"
     if latest["lastEditedAt"] is not None:
-        return "結論留言被編輯，請另貼新留言"
+        return f"留言 #{latest['fullDatabaseId']} 被編輯，請另貼新留言"
 
     lines = latest["body"].splitlines()
     verdict = re.fullmatch(rf"Review: (PASS|FAIL) ({SHA})", lines[0])
@@ -207,10 +216,6 @@ class DeliveryCheck:
         self.run_url = run_url
 
     def candidate_heads(self, event_name, event, open_prs):
-        if event_name == "pull_request_target":
-            pr = event["pull_request"]
-            # Moving or closing a PR may leave another PR alone on the old SHA.
-            return {pr["head"]["sha"], event.get("before")}
         if event_name == "issue_comment":
             pr = self.api.get(f"/pulls/{event['issue']['number']}")
             return {pr["head"]["sha"]} if pr["state"] == "open" else set()
@@ -290,7 +295,7 @@ class DeliveryCheck:
 
         open_prs = list(self.api.pages("/pulls", state="open"))
         heads = self.candidate_heads(event_name, event, open_prs)
-        for sha in sorted(heads - {None}):
+        for sha in sorted(heads):
             sharing = [pr for pr in open_prs if pr["head"]["sha"] == sha]
             eligible = [pr for pr in sharing if pr["base"]["ref"] == self.default_branch]
             if not eligible:
